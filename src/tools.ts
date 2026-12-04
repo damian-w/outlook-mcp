@@ -128,7 +128,7 @@ export function registerTools(server: McpServer, config: Config): void {
     {
       title: 'Show the Outlook account',
       description:
-        'Shows the single Exchange account this server is limited to: connection state, whether Outlook is offline or set to download headers only, and message/folder totals. Other accounts and "On My Computer" folders are never visible.',
+        'Shows the single Exchange account this server is limited to: connection state, whether Outlook is offline or set to download headers only, and message/folder totals. Other accounts, "On My Computer" folders and shared, delegated or public folders are never visible.',
       inputSchema: {},
       annotations: READ_ONLY,
     },

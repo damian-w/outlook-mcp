@@ -2,6 +2,8 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type {
   ExportItem,
+  IdRange,
+  IdRequest,
   MessageDetail,
   Outlook,
   PageExtra,
@@ -141,6 +143,21 @@ export class FakeOutlook {
       stable: true,
       rows,
     };
+  }
+
+  async listIds(reqs: IdRequest[]): Promise<Map<number, IdRange | null>> {
+    this.calls.push({ method: 'listIds', args: [reqs] });
+    const out = new Map<number, IdRange | null>();
+    for (const r of reqs) {
+      if (!RAW_FOLDERS.folders.some((f) => f.id === r.folderId)) {
+        out.set(r.folderId, null);
+        continue;
+      }
+      const all = this.folderMessages(r.folderId);
+      const ids = r.end < r.start ? [] : all.slice(r.start - 1, r.end).map((m) => m.id);
+      out.set(r.folderId, { total: all.length, stable: true, ids });
+    }
+    return out;
   }
 
   async downloadCount(folderId: number) {

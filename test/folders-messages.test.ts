@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { subtree } from '../src/folders.ts';
+import { buildTree, subtree } from '../src/folders.ts';
 import { listMessages } from '../src/messages.ts';
 import { SearchIndex } from '../src/search.ts';
 import { FakeOutlook, makeMessages } from './fake-outlook.ts';
@@ -28,6 +28,40 @@ test('buildTree hides the mailbox root name and builds paths', () => {
     [2]
   );
   assert.deepEqual(subtree(tree, 99, true), []);
+});
+
+test('buildTree keeps only the mailbox root and what is below it', () => {
+  const f = (id: number, name: string, parentId: number | null) => ({
+    id,
+    name,
+    parentId,
+    unread: 0,
+    messages: 1,
+    newestId: null,
+    newestReceived: null,
+  });
+  const tree = buildTree({
+    folders: [
+      f(1, 'someone@example.com', null),
+      f(2, 'Inbox', 1),
+      f(3, 'Projects', 2),
+      f(10, 'Public Folders', null), // public folders: a second top-level tree
+      f(11, 'Team', 10),
+      f(20, 'colleague@example.com', null), // a shared mailbox
+      f(21, 'Inbox', 20),
+      f(30, 'Loop A', 31), // a cycle never reaches the root
+      f(31, 'Loop B', 30),
+    ],
+    roles: { inbox: 2, outbox: 21 },
+  });
+  assert.deepEqual(
+    tree.folders.map((x) => x.id).sort((a, b) => a - b),
+    [1, 2, 3]
+  );
+  assert.deepEqual(tree.roles, { inbox: 2 }, 'roles outside the mailbox are dropped');
+
+  const noInbox = buildTree({ folders: [f(1, 'Root', null), f(2, 'Inbox', 1)], roles: {} });
+  assert.equal(noInbox.folders.length, 0, 'without an Inbox nothing is trusted');
 });
 
 test('listMessages: one range read when unfiltered, extras only for downloaded mail', async () => {
@@ -161,7 +195,15 @@ test('search with fresh fingerprints skips unchanged folders entirely', async ()
   );
   before = fake.calls.length;
   assert.equal((await run()).totalMatches, 252);
-  const touched = new Set(fake.calls.slice(before).map((c) => c.args[0]));
+  const touched = new Set(
+    fake.calls
+      .slice(before)
+      .flatMap((c) =>
+        c.method === 'listIds'
+          ? (c.args[0] as { folderId: number }[]).map((r) => r.folderId)
+          : [c.args[0]]
+      )
+  );
   assert.deepEqual([...touched], [3]);
 });
 
@@ -180,4 +222,84 @@ test('a since-search skips folders whose newest message is older, without readin
   });
   assert.equal(r.totalMatches, 11);
   assert.ok(!fake.calls.some((c) => c.args[0] === 3), 'old folder never read');
+});
+
+/** Search reads of messages (listRange) after `from`, as [start, end] pairs. */
+function rangeReads(fake: FakeOutlook, from: number): [number, number][] {
+  return fake.calls
+    .slice(from)
+    .filter((c) => c.method === 'listRange')
+    .map((c) => [c.args[1] as number, c.args[2] as number]);
+}
+
+test('deleted mail is dropped by comparing ids, without rebuilding the folder', async () => {
+  const fake = new FakeOutlook();
+  fake.messages = makeMessages(2, 3000, 1, NEWEST);
+  const index = new SearchIndex(fake.asOutlook());
+  const scope = () => subtree(fake.tree(), 2, false);
+  const q = (query: string) => index.search({ query, folders: scope(), offset: 0, limit: 5 });
+
+  assert.equal((await q('"subject 1500"')).totalMatches, 1);
+  fake.messages = fake.messages.filter((m) => m.id !== 1500 && m.id !== 2200);
+  const before = fake.calls.length;
+  assert.equal((await q('"subject 1500"')).totalMatches, 0);
+  assert.equal((await q('subject')).totalMatches, 2998);
+  for (const [a, b] of rangeReads(fake, before)) assert.ok(b - a < 30, `small read ${a}-${b}`);
+});
+
+test('older mail synced in below the index is read on its own', async () => {
+  const fake = new FakeOutlook();
+  fake.messages = makeMessages(2, 300, 1, NEWEST);
+  const index = new SearchIndex(fake.asOutlook());
+  const q = () =>
+    index.search({
+      query: 'subject',
+      folders: subtree(fake.tree(), 2, false),
+      offset: 0,
+      limit: 1,
+    });
+
+  assert.equal((await q()).totalMatches, 300);
+  // Outlook is still syncing: 50 older messages appear at the bottom of the folder.
+  fake.messages.push(...makeMessages(2, 50, 8000, new Date(NEWEST.getTime() - 400 * 3_600_000)));
+  const before = fake.calls.length;
+  assert.equal((await q()).totalMatches, 350);
+  assert.ok(
+    !rangeReads(fake, before).some(([a, b]) => a === 1 && b > 30),
+    'the folder is not read again from the top'
+  );
+});
+
+test('a change that keeps the count and newest message is caught by the periodic id check', async () => {
+  const fake = new FakeOutlook();
+  fake.messages = [...makeMessages(2, 400, 1, NEWEST), ...makeMessages(3, 100, 5000, NEWEST)];
+  let now = 0;
+  const index = new SearchIndex(fake.asOutlook(), { now: () => now, revalidateMs: 60_000 });
+  const run = (query: string) =>
+    index.search({
+      query,
+      folders: subtree(fake.tree(), 2, true),
+      freshFingerprints: true,
+      offset: 0,
+      limit: 5,
+    });
+
+  assert.equal((await run('subject')).totalMatches, 500);
+  // One message is moved out of the middle of the Inbox and an older one moved in.
+  fake.messages = fake.messages.filter((m) => m.id !== 200);
+  fake.messages.push(
+    ...makeMessages(2, 1, 9000, new Date(NEWEST.getTime() - 250.5 * 3_600_000), {
+      subject: 'Filed later',
+    })
+  );
+  assert.equal((await run('filed')).totalMatches, 0, 'not seen before the check is due');
+
+  now += 60_000;
+  const before = fake.calls.length;
+  assert.equal((await run('filed')).totalMatches, 1);
+  assert.equal((await run('"subject 200"')).totalMatches, 0);
+  const idCalls = fake.calls.slice(before).filter((c) => c.method === 'listIds');
+  assert.equal(idCalls.length, 1, 'one id read for all due folders');
+  assert.equal((idCalls[0]!.args[0] as unknown[]).length, 2);
+  for (const [a, b] of rangeReads(fake, before)) assert.ok(b - a < 30, `small read ${a}-${b}`);
 });

@@ -10,6 +10,8 @@
  *  - no `whose` filters or Outlook search: filtering happens in TypeScript over plain reads;
  *  - the account, folder or message is always checked against the configured Exchange account
  *    (same class, id and address), so "On My Computer" folders and any other account are unreachable;
+ *  - folders and messages must also sit under the account's own mailbox root (the Inbox's parent),
+ *    so shared, delegated and public folders that Outlook shows inside the account are unreachable;
  *  - content of rights-protected (IRM) or S/MIME-encrypted messages is never read or saved, because
  *    that can make Outlook contact a rights server or ask for keys.
  *
@@ -20,10 +22,13 @@ const RUN_START = `
 on run argv
 	if application "Microsoft Outlook" is not running then error "OUTLOOK_MCP:NOT_RUNNING" number 1000
 	set vWanted to item 1 of argv
+	script vMemo
+		property vOkIds : {}
+	end script
 	tell application "Microsoft Outlook"
 		with timeout of 900 seconds
 			set vAcct to my findAccount(vWanted)
-			set vMe to {vCls:class of vAcct, vAid:id of vAcct, vAem:email address of vAcct}
+			set vMe to {vCls:class of vAcct, vAid:id of vAcct, vAem:email address of vAcct, vRoot:my mailboxRoot(vAcct), vMemo:vMemo}
 `;
 
 const RUN_END = `
@@ -58,12 +63,47 @@ on sameAccount(vX, vMe)
 	return false
 end sameAccount
 
+on mailboxRoot(vAcct)
+	tell application "Microsoft Outlook"
+		try
+			set vR to container of (inbox of vAcct)
+			if (class of vR) is mail folder then return id of vR
+		end try
+	end tell
+	return missing value
+end mailboxRoot
+
+on inMailbox(vF, vMe)
+	tell application "Microsoft Outlook"
+		try
+			set vRoot to vRoot of vMe
+			if vRoot is missing value then return false
+			set vS to vMemo of vMe
+			set vC to vF
+			set vChain to {}
+			repeat 64 times
+				set vCid to id of vC
+				if vCid is vRoot or vCid is in vS's vOkIds then
+					repeat with vP in vChain
+						set end of vS's vOkIds to (contents of vP)
+					end repeat
+					return true
+				end if
+				set end of vChain to vCid
+				set vC to container of vC
+				if (class of vC) is not mail folder then return false
+			end repeat
+		end try
+	end tell
+	return false
+end inMailbox
+
 on checkFolder(vFid, vMe)
 	tell application "Microsoft Outlook"
 		set vOk to false
 		try
 			set vF to mail folder id vFid
-			set vOk to my sameAccount(account of vF, vMe)
+			set vOk to my sameAccount(account of vF, vMe) and my inMailbox(vF, vMe)
 		end try
 		if not vOk then error "OUTLOOK_MCP:FOLDER_NOT_FOUND" number 1002
 		return vF
@@ -75,7 +115,7 @@ on checkMessage(vMid, vMe)
 		set vOk to false
 		try
 			set vM to message id vMid
-			set vOk to my sameAccount(account of vM, vMe)
+			set vOk to my sameAccount(account of vM, vMe) and my inMailbox(folder of vM, vMe)
 		end try
 		if not vOk then error "OUTLOOK_MCP:MESSAGE_NOT_FOUND" number 1003
 		return vM
@@ -277,8 +317,9 @@ export const ACCOUNT_INFO = script(`
 `);
 
 /**
- * argv: account, withCounts ("1"/"0")
- * Returns only the configured account's mail folders, with parent ids and well-known folder ids.
+ * argv: account, level ("0" structure, "1" plus counts, "2" plus the newest message)
+ * Returns only the configured account's own mailbox folders (the root and everything below it),
+ * with parent ids and well-known folder ids.
  */
 export const FOLDERS = script(`
 			-- item 2: "0" structure only, "1" plus message counts, "2" plus the newest message's id and date
@@ -316,31 +357,52 @@ export const FOLDERS = script(`
 				property vKCounts : {}
 				property vKHeads : {}
 				property vKHeadDates : {}
+				property vInside : {}
 			end script
-			set vBulkParents to (count of vBox's vAllParents) = (count of vBox's vAllIds)
 			set vN to count of vBox's vAllIds
+			if (count of vBox's vAllParents) is not vN then
+				set vBox's vAllParents to {}
+				repeat with vI from 1 to vN
+					set vPid to missing value
+					try
+						set vPid to id of (container of mail folder id (item vI of vBox's vAllIds))
+					end try
+					set end of vBox's vAllParents to vPid
+				end repeat
+			end if
+			-- Only the mailbox root (the Inbox's parent) and folders below it: shared, delegated and
+			-- public folders hang elsewhere and are left out.
+			if (vRoot of vMe) is not missing value then
+				set end of vBox's vInside to (vRoot of vMe)
+				repeat 64 times
+					set vGrew to false
+					repeat with vI from 1 to vN
+						set vFid to item vI of vBox's vAllIds
+						if vFid is not in vBox's vInside and (item vI of vBox's vAllParents) is in vBox's vInside then
+							set end of vBox's vInside to vFid
+							set vGrew to true
+						end if
+					end repeat
+					if not vGrew then exit repeat
+				end repeat
+			end if
 			set vBulkAcct to (count of vBox's vAllEmails) = vN and (count of vBox's vAllAccIds) = vN and (count of vBox's vAllAccCls) = vN
-			repeat with vI from 1 to (count of vBox's vAllIds)
+			repeat with vI from 1 to vN
 				set vFid to item vI of vBox's vAllIds
 				set vMine to false
-				if vBulkAcct then
-					try
-						set vMine to (item vI of vBox's vAllAccCls) is (vCls of vMe) and (item vI of vBox's vAllAccIds) is (vAid of vMe) and (item vI of vBox's vAllEmails) is (vAem of vMe)
-					end try
-				else
-					try
-						set vMine to my sameAccount(account of mail folder id vFid, vMe)
-					end try
-				end if
-				if vMine then
-					set vPid to missing value
-					if vBulkParents then
-						set vPid to item vI of vBox's vAllParents
+				if vFid is in vBox's vInside then
+					if vBulkAcct then
+						try
+							set vMine to (item vI of vBox's vAllAccCls) is (vCls of vMe) and (item vI of vBox's vAllAccIds) is (vAid of vMe) and (item vI of vBox's vAllEmails) is (vAem of vMe)
+						end try
 					else
 						try
-							set vPid to id of (container of mail folder id vFid)
+							set vMine to my sameAccount(account of mail folder id vFid, vMe)
 						end try
 					end if
+				end if
+				if vMine then
+					set vPid to item vI of vBox's vAllParents
 					set end of vBox's vKIds to vFid
 					set end of vBox's vKNames to item vI of vBox's vAllNames
 					set end of vBox's vKUnread to item vI of vBox's vAllUnread
@@ -414,6 +476,33 @@ export const LIST_RANGE = script(`
 			end repeat
 			set vSP to my senderParts(vSenders)
 			return {vTotal:vTotal, vUnread:vUnread, vStable:vStable, vIds:vIds, vSubjects:vSubjects, vNames:item 1 of vSP, vAddrs:item 2 of vSP, vDates:my toSeconds(vDates, vE), vRead:vRead, vPartial:vPartial}
+`);
+
+/**
+ * argv: account, then one "folderId,start,end" per folder (1-based, inclusive)
+ * Message ids only, newest first, to check a search index against its folder. Several folders go in
+ * one call. A folder that fails the checks or can't be read comes back with vOk false; vStable is
+ * false when the message count changed during the read.
+ */
+export const LIST_IDS = script(`
+			set vOut to {}
+			repeat with vI from 2 to (count of argv)
+				set vReq to my splitIds(item vI of argv)
+				set vRec to {vFid:(item 1 of vReq), vOk:false, vTotal:0, vStable:false, vIds:{}}
+				try
+					set vF to my checkFolder(item 1 of vReq, vMe)
+					set vStart to item 2 of vReq
+					set vEnd to item 3 of vReq
+					set vTotal to count of messages of vF
+					if vEnd > vTotal then set vEnd to vTotal
+					set vIds to {}
+					if vStart <= vEnd then set vIds to id of messages vStart thru vEnd of vF
+					set vStable to (count of messages of vF) = vTotal
+					set vRec to {vFid:(item 1 of vReq), vOk:true, vTotal:vTotal, vStable:vStable, vIds:vIds}
+				end try
+				set end of vOut to vRec
+			end repeat
+			return vOut
 `);
 
 /** argv: account, folderId — how many messages Outlook holds and how many are not fully downloaded. */
@@ -567,6 +656,7 @@ export const ALL_SCRIPTS: Readonly<Record<string, string>> = {
   ACCOUNT_INFO,
   FOLDERS,
   LIST_RANGE,
+  LIST_IDS,
   DOWNLOAD_COUNT,
   PAGE_EXTRAS,
   GET_MESSAGE,

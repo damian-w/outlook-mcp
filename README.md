@@ -26,9 +26,11 @@ private folder on your disk.
   - messages Outlook holds only as headers so far are reported as `"downloaded": false` and left alone;
   - rights-protected (IRM) and S/MIME-encrypted messages are never opened, because that could
     contact a rights server or prompt for keys.
-- **One account only.** Every script checks that a folder or message belongs to the configured
-  Exchange account, by account class, id and address. "On My Computer" folders and other accounts
-  are invisible.
+- **One mailbox only.** Every script checks that a folder or message belongs to the configured
+  Exchange account, by account class, id and address, and sits under that account's own mailbox
+  root. These are all invisible:
+  - "On My Computer" folders and other accounts;
+  - shared, delegated and public folders that Outlook shows inside the account.
 - **Outlook is never launched.** If Outlook isn't running, tools return `NOT_RUNNING`.
 - **Tool input never becomes code.** Values reach AppleScript only as `argv`. File names from mail
   are sanitised before touching a path.
@@ -111,6 +113,10 @@ and matches them in memory:
 - **Later searches:** near-instant.
 - **New mail:** the index tops up as mail arrives. In searches across many folders, new mail
   shows up within about a minute.
+- **Deleted, moved or older mail:** found by comparing message ids, so only the messages that
+  changed are read again.
+- **Every 15 minutes:** the index is also checked id by id, in one Outlook call for all folders.
+  This catches the rare change that leaves a folder's message count and newest message the same.
 
 Message bodies are not searched. Export a folder and search the files for that.
 
@@ -144,17 +150,16 @@ Measured on a ~70,000-message mailbox while Outlook was still syncing:
 | Search one folder                                             | 0.5 s   |
 | First search of the whole account, last 14 days (173 folders) | ~70 s   |
 | Repeat searches                                               | instant |
+| Id check of the whole account's index (every 15 minutes)      | ~7 s    |
 
 ## Limitations
 
 - **Download status:** it shows what Outlook holds locally. Whether Outlook has fetched everything
   on the server is shown only in Outlook's status bar.
-- **Search freshness:** the search index lives in memory and is rebuilt after a restart. It is
-  refreshed when a folder's count or newest message changes. A rare change that leaves both the
-  same, such as one message moved in while another is moved out of the middle, is caught only after
-  a restart.
-- **Shared folders:** delegated or shared folders that Outlook shows inside the account count as
-  part of it.
+- **Search freshness:** the search index lives in memory and is rebuilt after a restart. A change
+  that leaves a folder's message count and newest message the same can take up to 15 minutes to
+  show in search.
+- **Shared mail:** shared mailboxes, delegated folders and public folders cannot be read.
 - **Legacy Outlook:** Microsoft is phasing it out. This server stops working once it is gone.
 
 ## Development

@@ -40,6 +40,7 @@ commits. Use `example.com` addresses in fixtures.
 - No `whose` filters and no Outlook search: bulk-read properties (`subject of messages A thru B of f`)
   and filter in TypeScript.
 - Never read content of partially downloaded, rights-protected or S/MIME messages.
-- Check folders and messages against the account with `checkFolder` / `checkMessage`.
+- Check folders and messages with `checkFolder` / `checkMessage`: same account, and under the
+  mailbox root (the Inbox's parent), so shared, delegated and public folders stay out.
 - `save` only as `save vX in (POSIX file vPath)`, into directories TypeScript created.
 - Run `pnpm test`; the osacompile test also checks every vName stays a plain variable.

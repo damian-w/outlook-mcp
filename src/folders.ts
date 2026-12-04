@@ -26,14 +26,46 @@ export interface FolderTree {
 /** Builds paths and depths from the flat folder list Outlook returns. */
 export function buildTree(raw: RawFolders, detail: FolderDetail = 1): FolderTree {
   const rawById = new Map(raw.folders.map((f) => [f.id, f]));
-  const roleById = new Map<number, FolderRole>();
-  for (const [role, id] of Object.entries(raw.roles) as [FolderRole, number][])
-    roleById.set(id, role);
 
   // The mailbox root is the parent of the Inbox. Its name can be the account address, so it is never
   // used in paths.
   const inboxId = raw.roles.inbox;
   const rootId = inboxId !== undefined ? (rawById.get(inboxId)?.parentId ?? null) : null;
+
+  // Only the root and folders below it are the account's own mailbox. Shared, delegated and public
+  // folders that Outlook lists under the account hang elsewhere; the script already leaves them
+  // out, and this keeps them out even if it did not.
+  const inside = new Map<number, boolean>();
+  const isInside = (id: number): boolean => {
+    const chain: number[] = [];
+    let found = false;
+    for (let cur: number | null = id; cur !== null;) {
+      const known = inside.get(cur);
+      if (known !== undefined) {
+        found = known;
+        break;
+      }
+      if (cur === rootId) {
+        found = true;
+        break;
+      }
+      if (chain.includes(cur)) break; // a cycle: not under the root
+      chain.push(cur);
+      cur = rawById.get(cur)?.parentId ?? null;
+    }
+    for (const c of chain) inside.set(c, found);
+    return found;
+  };
+  const own = rootId === null ? [] : raw.folders.filter((f) => isInside(f.id));
+
+  const roles: Partial<Record<FolderRole, number>> = {};
+  const roleById = new Map<number, FolderRole>();
+  for (const [role, id] of Object.entries(raw.roles) as [FolderRole, number][]) {
+    if (rootId !== null && isInside(id)) {
+      roles[role] = id;
+      roleById.set(id, role);
+    }
+  }
 
   const byId = new Map<number, Folder>();
   const resolve = (id: number, seen: Set<number>): Folder | undefined => {
@@ -42,9 +74,11 @@ export function buildTree(raw: RawFolders, detail: FolderDetail = 1): FolderTree
     const f = rawById.get(id);
     if (!f || seen.has(id)) return undefined;
     seen.add(id);
-    const parent =
-      f.parentId !== null && rawById.has(f.parentId) ? resolve(f.parentId, seen) : undefined;
     const isRoot = id === rootId;
+    const parent =
+      !isRoot && f.parentId !== null && rawById.has(f.parentId)
+        ? resolve(f.parentId, seen)
+        : undefined;
     // The mailbox root is usually named after the account address; never let an address into a
     // path (paths become export folder names), even if the Inbox could not be identified.
     const name = isRoot ? '(mailbox root)' : f.name.includes('@') && !parent ? '(mailbox)' : f.name;
@@ -64,12 +98,12 @@ export function buildTree(raw: RawFolders, detail: FolderDetail = 1): FolderTree
     byId.set(id, folder);
     return folder;
   };
-  for (const f of raw.folders) resolve(f.id, new Set());
+  for (const f of own) resolve(f.id, new Set());
 
   const folders = [...byId.values()].sort((a, b) =>
     a.path.localeCompare(b.path, undefined, { sensitivity: 'base' })
   );
-  return { folders, byId, roles: raw.roles, detail };
+  return { folders, byId, roles, detail };
 }
 
 /** The folder and (optionally) every folder below it. */

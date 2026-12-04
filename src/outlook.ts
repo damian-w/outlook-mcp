@@ -70,6 +70,20 @@ export interface RangeRow {
   isRead: boolean;
   downloaded: boolean;
 }
+/** Message ids of positions start..end of one folder. */
+export interface IdRange {
+  total: number;
+  /** False when the folder's message count changed during the read. */
+  stable: boolean;
+  ids: number[];
+}
+
+export interface IdRequest {
+  folderId: number;
+  start: number;
+  end: number;
+}
+
 export interface RangeResult {
   total: number;
   /** The folder's unread count, read together with the range. */
@@ -285,6 +299,36 @@ export class Outlook {
         downloaded: bool(partial[i]) === false,
       })),
     };
+  }
+
+  /**
+   * Message ids only (newest first) for several folders in one call. A folder that failed the
+   * account and mailbox checks, or could not be read, maps to null.
+   */
+  async listIds(reqs: IdRequest[], opts?: RunOptions): Promise<Map<number, IdRange | null>> {
+    const out = new Map<number, IdRange | null>();
+    if (reqs.length === 0) return out;
+    const v = await this.run(
+      S.LIST_IDS,
+      reqs.map((r) => `${r.folderId},${r.start},${r.end}`),
+      opts
+    );
+    for (const item of list(v)) {
+      const r = rec(item, 'id range');
+      const id = num(r.vFid);
+      if (id === null) continue;
+      out.set(
+        id,
+        bool(r.vOk)
+          ? {
+              total: num(r.vTotal) ?? 0,
+              stable: bool(r.vStable) ?? false,
+              ids: list(r.vIds).map((x) => num(x) ?? 0),
+            }
+          : null
+      );
+    }
+    return out;
   }
 
   async downloadCount(
