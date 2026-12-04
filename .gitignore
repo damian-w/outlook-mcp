@@ -4,3 +4,10 @@ dist/
 *.tsbuildinfo
 .env
 .DS_Store
+
+# Exported mail must never be committed (the server also refuses to export inside a repository).
+outlook-mcp-exports/
+*.eml
+*.msg
+messages.jsonl
+export-info.json

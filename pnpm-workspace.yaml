@@ -1,0 +1,3 @@
+# Only install package versions that have been public for at least 7 days (in minutes).
+# Gives the ecosystem time to catch compromised releases before they reach this machine.
+minimumReleaseAge: 10080

@@ -1,98 +1,172 @@
-# outlook-mcp
+# outlook-mcp (read-only)
 
-An [MCP (Model Context Protocol)](https://modelcontextprotocol.io) server that lets AI agents manage **Microsoft Outlook on macOS** — read and send email, manage calendar events, and more.
+An [MCP](https://modelcontextprotocol.io) server that gives AI agents **read-only** access to **one
+Exchange mailbox in Legacy Outlook for Mac**, entirely on your Mac, through AppleScript.
+
+This is a hardened fork of [prixite/outlook-mcp](https://github.com/prixite/outlook-mcp). Everything
+that could send, reply, forward, delete, move, flag or mark mail is gone. Calendar tools are gone too.
+What is left reads what Outlook already holds locally. Two tools can write **copies** of mail to a
+private folder on your disk.
+
+## What it guarantees
+
+- **Nothing changes in Outlook.** Every AppleScript is fixed text in
+  [`src/applescript/scripts.ts`](src/applescript/scripts.ts). A static guard
+  ([`guard.ts`](src/applescript/guard.ts)) checks each script before every run. The guard rejects:
+  - commands that change data or settings;
+  - property writes;
+  - any app other than Outlook;
+  - `do shell script`, AppleScriptObjC and raw Apple Event codes.
+
+  Tests also compile every script against Outlook's dictionary, to prove each variable stays a
+  plain variable. Reading a message does not mark it read.
+
+- **Nothing contacts Exchange or any server.** The server never triggers sync, autodiscover, name
+  resolution, free/busy or downloads. It reads only what Outlook's own sync has already stored:
+  - messages Outlook holds only as headers so far are reported as `"downloaded": false` and left alone;
+  - rights-protected (IRM) and S/MIME-encrypted messages are never opened, because that could
+    contact a rights server or prompt for keys.
+- **One account only.** Every script checks that a folder or message belongs to the configured
+  Exchange account, by account class, id and address. "On My Computer" folders and other accounts
+  are invisible.
+- **Outlook is never launched.** If Outlook isn't running, tools return `NOT_RUNNING`.
+- **Tool input never becomes code.** Values reach AppleScript only as `argv`. File names from mail
+  are sanitised before touching a path.
+- **Exports stay private and local.** Export folders are created owner-only (0700, files 0600). The
+  server refuses to export into:
+  - cloud-synced folders (iCloud Desktop & Documents, OneDrive, Dropbox, Google Drive, …);
+  - `~/Library`;
+  - network volumes;
+  - any git or other version-controlled working tree, or common source folders (`~/Developer`, …).
 
 ## Requirements
 
-- macOS with Microsoft Outlook installed
-- Node.js ≥ 18
-- Outlook must be running and accessible via AppleScript
+- macOS with **Legacy Outlook**. New Outlook for Mac has no AppleScript support. In Outlook, turn
+  off "New Outlook".
+- An Exchange account in Outlook.
+- Node.js ≥ 24 (runs TypeScript natively) and pnpm.
+- The first call triggers macOS's **Automation** prompt, which lets your MCP client control
+  "Microsoft Outlook". Allow it. It is listed later under System Settings → Privacy & Security →
+  Automation.
 
-## Installation
+## Install
 
 ```bash
-npm install
-npm run build
+pnpm install
+pnpm run build
 ```
 
-## MCP Client Configuration
+## Configure
 
-Add to your MCP client config (e.g. Claude Desktop `claude_desktop_config.json`):
+| Variable                 | Required | Meaning                                                                  |
+| ------------------------ | -------- | ------------------------------------------------------------------------ |
+| `OUTLOOK_MCP_ACCOUNT`    | yes      | Email address of the Exchange account this server may read               |
+| `OUTLOOK_MCP_EXPORT_DIR` | no       | Where exports and saved attachments go (default `~/outlook-mcp-exports`) |
+
+Keep your address in your local MCP client config only. It never needs to go into this repository.
+
+Claude Code:
+
+```bash
+claude mcp add outlook --env OUTLOOK_MCP_ACCOUNT=you@example.com -- node /absolute/path/to/outlook-mcp/dist/index.js
+```
+
+Claude Desktop (`claude_desktop_config.json`):
 
 ```json
 {
   "mcpServers": {
     "outlook": {
       "command": "node",
-      "args": ["/absolute/path/to/outlook-mcp/dist/index.js"]
+      "args": ["/absolute/path/to/outlook-mcp/dist/index.js"],
+      "env": { "OUTLOOK_MCP_ACCOUNT": "you@example.com" }
     }
   }
 }
 ```
 
-Or run in dev mode (no build needed):
+## Tools
 
-```json
-{
-  "mcpServers": {
-    "outlook": {
-      "command": "npx",
-      "args": ["tsx", "/absolute/path/to/outlook-mcp/src/index.ts"]
-    }
-  }
-}
+| Tool                       | What it does                                                                                                                       | Writes       |
+| -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- | ------------ |
+| `outlook_list_accounts`    | The configured account: connected, offline/headers-only settings, folder and message totals                                        | —            |
+| `outlook_list_folders`     | Every folder with id, path, role (inbox, sent, …), message and unread counts                                                       | —            |
+| `outlook_list_messages`    | A folder's messages, newest first, with paging; optional unread-only, `since`/`until`, previews                                    | —            |
+| `outlook_search_messages`  | Words in subject or sender (case/accent-insensitive, `"quoted phrases"`), plus `from`, folder and date filters                     | —            |
+| `outlook_read_message`     | One message: recipients, dates, flags, categories, attachment list, body as plain text (HTML converted), optional HTML and headers | —            |
+| `outlook_download_status`  | How many messages Outlook holds per folder and how many are still headers only                                                     | —            |
+| `outlook_save_attachments` | Copies one message's attachments to `<export dir>/attachments/<id>/`                                                               | local copies |
+| `outlook_export_folder`    | Exports a folder (optionally with subfolders and dates) to `.eml`, attachments and `messages.jsonl`                                | local copies |
+
+Dates are ISO 8601 with your Mac's UTC offset. A date alone in `since` means the start of that day,
+and in `until` the end of that day.
+
+### Search
+
+`outlook_search_messages` never uses Outlook's search. The server reads subjects and senders in bulk
+and matches them in memory:
+
+- **First search:** a large folder takes a while to index. Using `since` keeps this short: folders
+  with no mail that recent are skipped without being read.
+- **Later searches:** near-instant.
+- **New mail:** the index tops up as mail arrives. In searches across many folders, new mail
+  shows up within about a minute.
+
+Message bodies are not searched. Export a folder and search the files for that.
+
+### Export
+
+`outlook_export_folder` first checks that every selected message is fully downloaded. If any is not,
+it writes nothing and reports what is pending, and Outlook's normal sync fills the gap. When
+everything is ready, it writes:
+
+```
+~/outlook-mcp-exports/<Folder - Path> (<folder id>)/
+  messages.jsonl        one JSON object per message: headers, recipients, plain-text body, attachment list
+  eml/<id>.eml          the complete original message
+  attachments/<id>/<n>-<name>
+  export-info.json      what was exported and when (no addresses)
 ```
 
-## Available Tools
+Large folders export in calls of `max_messages` (default 500); call again to continue. A message is
+added to `messages.jsonl` only after all its files are saved. The file is also the progress record:
+reruns skip what is done, retry what failed, and pick up new mail. Rights-protected or encrypted
+messages are recorded with headers only. Expect about 0.5 s per message while Outlook is busy syncing.
 
-### Email
+### Speed
 
-| Tool | Description |
-|------|-------------|
-| `outlook_list_messages` | List recent messages from a folder; optional `account` filter to target a specific account |
-| `outlook_read_message` | Read the full content of a message by ID |
-| `outlook_search_messages` | Search inbox by keyword (subject, sender, preview); optional `account` filter |
-| `outlook_send_email` | Compose and send an email |
-| `outlook_reply` | Reply to a message (supports reply-all) |
-| `outlook_forward` | Forward a message to one or more recipients |
-| `outlook_delete_message` | Move a message to Deleted Items |
-| `outlook_mark_read` | Mark a message as read or unread |
-| `outlook_list_folders` | List all mail folders with unread counts and account email |
-| `outlook_list_accounts` | List all configured email accounts with inbox unread counts |
+Measured on a ~70,000-message mailbox while Outlook was still syncing:
 
-#### Multi-account support
+| Operation                                                     | Time    |
+| ------------------------------------------------------------- | ------- |
+| Read a message                                                | 0.6 s   |
+| List a page of 25 (with previews)                             | 3–5 s   |
+| Search one folder                                             | 0.5 s   |
+| First search of the whole account, last 14 days (173 folders) | ~70 s   |
+| Repeat searches                                               | instant |
 
-`outlook_list_messages` and `outlook_search_messages` accept an optional `account` parameter:
+## Limitations
 
-- Pass an account email (e.g. `"you@company.com"`) to target that account's folders.
-- Pass `"unknown"` to target accounts whose email cannot be resolved via AppleScript (e.g. Google Workspace accounts in new Outlook for Mac).
-- Omit to use the default inbox (highest unread count across accounts).
-
-Use `outlook_list_accounts` to see available accounts, and `outlook_list_folders` to inspect which folders belong to which account.
-
-### Calendar
-
-| Tool | Description |
-|------|-------------|
-| `outlook_list_events` | List upcoming calendar events |
-| `outlook_get_event` | Get full details of a calendar event by ID |
-| `outlook_create_event` | Create a new calendar event |
+- **Download status:** it shows what Outlook holds locally. Whether Outlook has fetched everything
+  on the server is shown only in Outlook's status bar.
+- **Search freshness:** the search index lives in memory and is rebuilt after a restart. It is
+  refreshed when a folder's count or newest message changes. A rare change that leaves both the
+  same, such as one message moved in while another is moved out of the middle, is caught only after
+  a restart.
+- **Shared folders:** delegated or shared folders that Outlook shows inside the account count as
+  part of it.
+- **Legacy Outlook:** Microsoft is phasing it out. This server stops working once it is gone.
 
 ## Development
 
 ```bash
-npm run dev          # Run with tsx (no build step)
-npm run build        # Compile TypeScript
-npm run lint         # Check for lint errors
-npm run lint:fix     # Auto-fix lint errors
-npm run format       # Format source files
-npm run format:check # Check formatting without writing
+pnpm run check      # format check, lint, type-check, tests, build
+pnpm test           # node --test; Outlook is replaced by an in-memory fake
+pnpm run dev        # run from source
 ```
 
-## How It Works
+Tests never touch real mail. The only test that touches Outlook compiles the scripts without
+running them, and it is skipped when Outlook isn't installed.
 
-Each tool call generates an AppleScript, executes it via `osascript`, and parses the output (tab-separated values) back into structured JSON. No external APIs or OAuth tokens are required — it communicates directly with the Outlook macOS app.
-
-## License
-
-MIT
+Ideas such as stdin `osascript`, direct id lookups, range reads and HTML-to-text came partly from
+[hasan-imam/mcp-outlook-applescript](https://github.com/hasan-imam/mcp-outlook-applescript).

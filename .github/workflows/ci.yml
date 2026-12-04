@@ -2,31 +2,37 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [master]
   pull_request:
-    branches: [main]
+    branches: [master]
+
+permissions:
+  contents: read
 
 jobs:
   ci:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: [24, 26]
 
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
+      # Exact version tags; consider pinning to commit SHAs (e.g. with Dependabot) for supply-chain safety.
+      - uses: actions/checkout@v7.0.1
         with:
-          node-version: '20'
-          cache: 'npm'
+          persist-credentials: false
 
-      - name: Install dependencies
-        run: npm ci
+      - uses: pnpm/action-setup@v6.1.1
 
-      - name: Check formatting
-        run: npm run format:check
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: ${{ matrix.node }}
+          cache: pnpm
 
-      - name: Lint
-        run: npm run lint
-
-      - name: Type check & build
-        run: npm run build
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run format:check
+      - run: pnpm run lint
+      - run: pnpm run typecheck
+      # The Outlook compile test skips itself on Linux; everything else uses in-memory fakes.
+      - run: pnpm test
+      - run: pnpm run build
